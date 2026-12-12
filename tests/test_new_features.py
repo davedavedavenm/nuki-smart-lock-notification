@@ -201,6 +201,7 @@ def test_webhook_rejects_bad_secret(app):
     app_module.config.webhook_secret = 'correct-secret'
     resp = app.post('/webhook/nuki/wrong-secret', json={})
     assert resp.status_code == 403
+    assert not os.path.exists(app_module.wake_signal.path)
     entries = app_module.audit.recent(action_filter='webhook.rejected')
     assert len(entries) == 1
 
@@ -248,6 +249,100 @@ def test_webhook_signature_verified_and_mismatch_audited(app):
     assert resp.status_code == 200  # URL secret still admits it
     entries = app_module.audit.recent(action_filter='webhook.hit')
     assert 'signature=MISMATCH' in entries[0]['detail']
+
+
+def test_telegram_delivery_uses_bounded_https_transport(monkeypatch):
+    from scripts.nuki import notification as notification_module
+
+    cfg = FakeConfig(telegram_bot_token='test-token', telegram_chat_id='123')
+    n = Notifier(cfg)
+    calls = []
+
+    class Response:
+        status_code = 200
+
+    def fake_post(url, data, timeout):
+        calls.append((url, data, timeout))
+        return Response()
+
+    monkeypatch.setattr(notification_module.requests, 'post', fake_post)
+    assert n.send_telegram('offline test') is True
+    assert calls[0][0] == 'https://api.telegram.org/bottest-token/sendMessage'
+    assert calls[0][1]['chat_id'] == '123'
+    assert calls[0][2] == notification_module.NOTIFICATION_TRANSPORT_TIMEOUT
+
+
+def test_telegram_delivery_timeout_fails_closed(monkeypatch):
+    from requests.exceptions import Timeout
+    from scripts.nuki import notification as notification_module
+
+    n = Notifier(FakeConfig(telegram_bot_token='test-token', telegram_chat_id='123'))
+    calls = []
+
+    def fake_post(url, data, timeout):
+        calls.append(timeout)
+        raise Timeout('simulated timeout')
+
+    monkeypatch.setattr(notification_module.requests, 'post', fake_post)
+    assert n.send_telegram('offline test') is False
+    assert calls == [notification_module.NOTIFICATION_TRANSPORT_TIMEOUT]
+
+
+def test_email_delivery_uses_bounded_starttls_transport(monkeypatch):
+    from scripts.nuki import notification as notification_module
+
+    cfg = FakeConfig(
+        smtp_server='smtp.example.invalid', smtp_port=587,
+        email_sender='sender@example.invalid',
+        email_recipient='recipient@example.invalid',
+        email_username='user', email_password='password',
+    )
+    n = Notifier(cfg)
+    calls = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            calls.append(('connect', host, port, timeout))
+
+        def starttls(self):
+            calls.append(('starttls',))
+
+        def login(self, username, password):
+            calls.append(('login', username))
+
+        def sendmail(self, sender, recipient, body):
+            calls.append(('sendmail', sender, recipient))
+
+        def quit(self):
+            calls.append(('quit',))
+
+    monkeypatch.setattr(notification_module.smtplib, 'SMTP', FakeSMTP)
+    assert n.send_email('offline test', 'body') is True
+    assert calls[0] == (
+        'connect', 'smtp.example.invalid', 587,
+        notification_module.NOTIFICATION_TRANSPORT_TIMEOUT,
+    )
+    assert ('starttls',) in calls
+
+
+def test_email_delivery_connection_timeout_fails_closed(monkeypatch):
+    from scripts.nuki import notification as notification_module
+
+    calls = []
+
+    def fail_connect(host, port, timeout):
+        calls.append(timeout)
+        raise TimeoutError('simulated timeout')
+
+    monkeypatch.setattr(notification_module.smtplib, 'SMTP', fail_connect)
+    n = Notifier(FakeConfig(
+        smtp_server='smtp.example.invalid', smtp_port=587,
+        email_sender='sender@example.invalid',
+        email_recipient='recipient@example.invalid',
+        email_username='user', email_password='password',
+    ))
+    assert n.send_email('offline test', 'body') is False
+    assert calls == [notification_module.NOTIFICATION_TRANSPORT_TIMEOUT]
 
 
 def test_webhook_requires_post(app):

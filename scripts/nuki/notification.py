@@ -7,6 +7,11 @@ from datetime import datetime
 
 logger = logging.getLogger('nuki_monitor')
 
+# Bound outbound notification calls so a stalled provider cannot hold the
+# monitor loop indefinitely. HTTPS certificate verification and SMTP STARTTLS
+# verification remain enabled by their respective library defaults.
+NOTIFICATION_TRANSPORT_TIMEOUT = 15
+
 class Notifier:
     def __init__(self, config):
         self.config = config
@@ -422,7 +427,11 @@ class Notifier:
                 msg.attach(MIMEText(body, 'html'))
             
             # Connect to server and send
-            server = smtplib.SMTP(self.config.smtp_server, self.config.smtp_port)
+            server = smtplib.SMTP(
+                self.config.smtp_server,
+                self.config.smtp_port,
+                timeout=NOTIFICATION_TRANSPORT_TIMEOUT,
+            )
             server.starttls()
             server.login(self.config.email_username, self.config.email_password)
             server.sendmail(self.config.email_sender, self.config.email_recipient, msg.as_string())
@@ -450,7 +459,11 @@ class Notifier:
                 'parse_mode': 'Markdown'
             }
             
-            response = requests.post(url, data=payload)
+            response = requests.post(
+                url,
+                data=payload,
+                timeout=NOTIFICATION_TRANSPORT_TIMEOUT,
+            )
             
             if response.status_code == 200:
                 logger.info("Telegram notification sent successfully")
