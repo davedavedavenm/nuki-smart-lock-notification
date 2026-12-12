@@ -4,6 +4,8 @@ import json
 import time
 import hmac
 import hashlib
+import smtplib
+import ssl
 import pytest
 from datetime import datetime
 
@@ -261,8 +263,8 @@ def test_telegram_delivery_uses_bounded_https_transport(monkeypatch):
     class Response:
         status_code = 200
 
-    def fake_post(url, data, timeout):
-        calls.append((url, data, timeout))
+    def fake_post(url, data, timeout, allow_redirects):
+        calls.append((url, data, timeout, allow_redirects))
         return Response()
 
     monkeypatch.setattr(notification_module.requests, 'post', fake_post)
@@ -270,6 +272,7 @@ def test_telegram_delivery_uses_bounded_https_transport(monkeypatch):
     assert calls[0][0] == 'https://api.telegram.org/bottest-token/sendMessage'
     assert calls[0][1]['chat_id'] == '123'
     assert calls[0][2] == notification_module.NOTIFICATION_TRANSPORT_TIMEOUT
+    assert calls[0][3] is False
 
 
 def test_telegram_delivery_timeout_fails_closed(monkeypatch):
@@ -279,13 +282,34 @@ def test_telegram_delivery_timeout_fails_closed(monkeypatch):
     n = Notifier(FakeConfig(telegram_bot_token='test-token', telegram_chat_id='123'))
     calls = []
 
-    def fake_post(url, data, timeout):
-        calls.append(timeout)
+    def fake_post(url, data, timeout, allow_redirects):
+        calls.append((timeout, allow_redirects))
         raise Timeout('simulated timeout')
 
     monkeypatch.setattr(notification_module.requests, 'post', fake_post)
     assert n.send_telegram('offline test') is False
-    assert calls == [notification_module.NOTIFICATION_TRANSPORT_TIMEOUT]
+    assert calls == [(notification_module.NOTIFICATION_TRANSPORT_TIMEOUT, False)]
+
+
+def test_telegram_redirect_is_not_followed(monkeypatch):
+    from scripts.nuki import notification as notification_module
+
+    n = Notifier(FakeConfig(telegram_bot_token='test-token', telegram_chat_id='123'))
+    calls = []
+
+    class Redirect:
+        status_code = 302
+        text = 'redirect rejected'
+
+    def fake_post(url, data, timeout, allow_redirects):
+        calls.append((url, data, allow_redirects))
+        return Redirect()
+
+    monkeypatch.setattr(notification_module.requests, 'post', fake_post)
+    assert n.send_telegram('offline test') is False
+    assert len(calls) == 1
+    assert calls[0][0].startswith('https://api.telegram.org/')
+    assert calls[0][2] is False
 
 
 def test_email_delivery_uses_bounded_starttls_transport(monkeypatch):
@@ -304,8 +328,8 @@ def test_email_delivery_uses_bounded_starttls_transport(monkeypatch):
         def __init__(self, host, port, timeout):
             calls.append(('connect', host, port, timeout))
 
-        def starttls(self):
-            calls.append(('starttls',))
+        def starttls(self, context):
+            calls.append(('starttls', context))
 
         def login(self, username, password):
             calls.append(('login', username))
@@ -322,7 +346,51 @@ def test_email_delivery_uses_bounded_starttls_transport(monkeypatch):
         'connect', 'smtp.example.invalid', 587,
         notification_module.NOTIFICATION_TRANSPORT_TIMEOUT,
     )
-    assert ('starttls',) in calls
+    starttls_call = next(call for call in calls if call[0] == 'starttls')
+    context = starttls_call[1]
+    assert context.verify_mode == notification_module.ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+
+
+@pytest.mark.parametrize('failure_kind', [
+    'starttls_unavailable',
+    'invalid_certificate_chain',
+    'wrong_hostname',
+])
+def test_email_starttls_failures_stop_before_auth_or_send(monkeypatch, failure_kind):
+    from scripts.nuki import notification as notification_module
+
+    calls = []
+
+    class FailingSMTP:
+        def __init__(self, host, port, timeout):
+            calls.append('connect')
+
+        def starttls(self, context):
+            calls.append(('starttls', context.verify_mode, context.check_hostname))
+            if failure_kind == 'starttls_unavailable':
+                raise smtplib.SMTPNotSupportedError('STARTTLS unavailable')
+            verify_code = 62 if failure_kind == 'wrong_hostname' else 20
+            raise ssl.SSLCertVerificationError(verify_code, 'simulated verification failure')
+
+        def login(self, username, password):
+            calls.append('login')
+
+        def sendmail(self, sender, recipient, body):
+            calls.append('sendmail')
+
+    monkeypatch.setattr(notification_module.smtplib, 'SMTP', FailingSMTP)
+    n = Notifier(FakeConfig(
+        smtp_server='smtp.example.invalid', smtp_port=587,
+        email_sender='sender@example.invalid',
+        email_recipient='recipient@example.invalid',
+        email_username='user', email_password='password',
+    ))
+    assert n.send_email('offline test', 'body') is False
+    assert calls[0] == 'connect'
+    assert calls[1] == ('starttls', notification_module.ssl.CERT_REQUIRED, True)
+    assert 'login' not in calls
+    assert 'sendmail' not in calls
 
 
 def test_email_delivery_connection_timeout_fails_closed(monkeypatch):

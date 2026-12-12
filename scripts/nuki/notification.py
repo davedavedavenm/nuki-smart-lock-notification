@@ -1,6 +1,7 @@
 import logging
 import requests
 import smtplib
+import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from datetime import datetime
@@ -8,8 +9,7 @@ from datetime import datetime
 logger = logging.getLogger('nuki_monitor')
 
 # Bound outbound notification calls so a stalled provider cannot hold the
-# monitor loop indefinitely. HTTPS certificate verification and SMTP STARTTLS
-# verification remain enabled by their respective library defaults.
+# monitor loop indefinitely. SMTP STARTTLS verifies the server chain and name.
 NOTIFICATION_TRANSPORT_TIMEOUT = 15
 
 class Notifier:
@@ -432,7 +432,7 @@ class Notifier:
                 self.config.smtp_port,
                 timeout=NOTIFICATION_TRANSPORT_TIMEOUT,
             )
-            server.starttls()
+            server.starttls(context=ssl.create_default_context())
             server.login(self.config.email_username, self.config.email_password)
             server.sendmail(self.config.email_sender, self.config.email_recipient, msg.as_string())
             server.quit()
@@ -463,6 +463,7 @@ class Notifier:
                 url,
                 data=payload,
                 timeout=NOTIFICATION_TRANSPORT_TIMEOUT,
+                allow_redirects=False,
             )
             
             if response.status_code == 200:
